@@ -1,0 +1,13 @@
+plugins {
+  id 'com.android.application' version '8.5.2'
+  id 'org.jetbrains.kotlin.android' version '1.9.24'
+}
+android {
+  namespace 'app.jobprep'
+  compileSdk 34
+  defaultConfig { applicationId 'app.jobprep'; minSdk 26; targetSdk 34; versionCode 7; versionName '1.6' }
+  signingConfigs { debug { storeFile file('app.keystore'); storePassword 'android'; keyAlias 'k'; keyPassword 'android' } }
+  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+  kotlinOptions { jvmTarget = '17' }
+}
+dependencies { implementation 'com.tom-roush:pdfbox-android:2.0.27.0'; implementation 'cz.adaptech.tesseract4android:tesseract4android:4.7.0' }
