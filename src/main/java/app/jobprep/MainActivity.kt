@@ -3,6 +3,8 @@ package app.jobprep
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.res.ColorStateList
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
@@ -30,6 +32,7 @@ class MainActivity : Activity() {
     private var target = ""
     private var written = false
     private var useAi = false
+    private var useExternal = false
     private val colors = listOf("#1e3a8a" to "#3b66d9", "#4c2a9e" to "#7c55d9", "#9d2459" to "#d6456f",
         "#115e70" to "#1c93a8", "#1c6b48" to "#2f9e6b", "#9a4a16" to "#cc7a2b")
 
@@ -130,8 +133,9 @@ class MainActivity : Activity() {
         }
         box.button("MCQ PDF আপলোড", 4, R.drawable.ic_upload) {
             AlertDialog.Builder(this).setTitle("কোন মোডে পড়বেন?")
-                .setItems(arrayOf("অফলাইন (AI ছাড়া, ফ্রি)", "AI মোড (ইন্টারনেট লাগবে)")) { _, i ->
-                    if (i == 0) { useAi = false; pick(id, false) } else withKey { useAi = true; pick(id, false) }
+                .setItems(arrayOf("অফলাইন (AI ছাড়া, ফ্রি)", "AI মোড (ইন্টারনেট লাগবে)", "ChatGPT/অন্য AI অ্যাপ থেকে আনুন (key লাগে না)")) { _, i ->
+                    useExternal = i == 2
+                    if (i == 1) withKey { useAi = true; pick(id, false) } else { useAi = false; pick(id, false) }
                 }.show()
         }
         box.button("লিখিত PDF আপলোড", 5, R.drawable.ic_upload) { pick(id, true) }
@@ -156,6 +160,15 @@ class MainActivity : Activity() {
             val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "লিখিত প্রশ্ন"
             ask("নাম দিন", name.removeSuffix(".pdf")) {
                 db.getJSONArray("sets").put(JSONObject().put("cat", cat).put("name", it).put("written", true).put("uri", uri.toString()).put("qs", JSONArray())); save(); home(cat)
+            }
+            return
+        }
+        if (useExternal) {
+            useExternal = false
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            ask("পরীক্ষার নাম দিন", "নতুন পরীক্ষা") {
+                val set = JSONObject().put("cat", cat).put("name", it).put("written", false).put("source", uri.toString()).put("qs", JSONArray())
+                db.getJSONArray("sets").put(set); save(); modes(set); send(set)
             }
             return
         }
@@ -279,10 +292,57 @@ class MainActivity : Activity() {
 
     private fun questions(s: JSONObject) = s.getJSONArray("qs").let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
 
+    /** নির্দেশনা ক্লিপবোর্ডে কপি করে PDF অন্য অ্যাপে শেয়ার করে */
+    private fun send(s: JSONObject) {
+        val prompt = Gemini.PROMPT + "\nPut the JSON array in one code block. Do only 2 pages per reply, starting with pages 1-2; when I write next, do the following 2 pages."
+        (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("prompt", prompt))
+        toast("নির্দেশনা কপি হয়েছে। AI অ্যাপে পেস্ট করে পাঠান।")
+        runCatching {
+            val uri = Uri.parse(s.getString("source"))
+            contentResolver.openFileDescriptor(uri, "r")!!.close()
+            val share = Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM, uri)
+                .putExtra(Intent.EXTRA_TEXT, prompt).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            share.clipData = ClipData.newRawUri("pdf", uri)
+            startActivity(Intent.createChooser(share, "কোন অ্যাপে পাঠাবেন?"))
+        }.onFailure { toast("PDF পাঠানো গেল না। AI অ্যাপে নিজে আপলোড করুন।") }
+    }
+
+    private fun paste(s: JSONObject) {
+        val input = EditText(this).apply { hint = "AI-এর পুরো উত্তর এখানে পেস্ট করুন"; minLines = 5; maxLines = 10; gravity = Gravity.TOP }
+        val clip = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+        if ("\"o\"" in clip && !clip.startsWith("Ignore")) input.setText(clip)
+        AlertDialog.Builder(this).setTitle("উত্তর আনুন").setView(input)
+            .setPositiveButton("যোগ করুন") { _, _ -> addReply(s, input.text.toString()) }
+            .setNegativeButton("বাতিল", null).show()
+    }
+
+    private fun addReply(s: JSONObject, text: String) {
+        val found = runCatching { JSONArray(text.substring(text.indexOf('['), text.lastIndexOf(']') + 1)) }.getOrNull()
+            ?: return toast("প্রশ্নের তালিকা পড়া গেল না। পুরো উত্তরটি কপি করুন।")
+        val qs = s.getJSONArray("qs")
+        val seen = (0 until qs.length()).map { qs.getJSONObject(it).getString("q") }.toMutableSet()
+        var added = 0
+        for (i in 0 until found.length()) {
+            val q = found.optJSONObject(i) ?: continue
+            val o = q.optJSONArray("o")
+            val question = q.optString("q").trim()
+            if (o?.length() != 4 || question.isEmpty() || !seen.add(question)) continue
+            qs.put(JSONObject().put("q", question).put("o", o).put("a", q.optInt("a", -1).takeIf { it in 0..3 } ?: -1)
+                .put("e", q.optString("e")).put("t", q.optString("t", "অন্যান্য")))
+            added++
+        }
+        save(); modes(s)
+        toast("${added}টি নতুন প্রশ্ন যোগ হয়েছে, মোট ${qs.length()}টি")
+    }
+
     private fun modes(s: JSONObject) {
         val box = screen(s.getString("name"), { home(s.getString("cat")) })
         if (s.has("next") && (s.getInt("total") == 0 || s.getInt("next") < s.getInt("total")))
             box.button("বাকি পাতা AI দিয়ে পড়ুন (${s.getInt("next")}/${if (s.getInt("total") == 0) "?" else s.getInt("total").toString()} শেষ)", 4, R.drawable.ic_upload) { withKey { aiStep(s) } }
+        if (s.has("source")) {
+            box.button("AI-এর উত্তর পেস্ট করুন", 4, R.drawable.ic_add) { paste(s) }
+            box.button("PDF ও নির্দেশনা AI অ্যাপে পাঠান", 1, R.drawable.ic_upload) { send(s) }
+        }
         box.button("রিডিং মোড", 0, R.drawable.ic_doc) { read(s, questions(s), { modes(s) }) }
         box.button("পরীক্ষা দিন (শাফল, নেগেটিভ ০.৫)", 2, R.drawable.ic_timer) { exam(s) }
     }
